@@ -17,9 +17,9 @@ IMAGE_TAG="${IMAGE_TAG:-$(git rev-parse --short HEAD 2>/dev/null || date +%Y%m%d
 IMAGE="gcr.io/${PROJECT_ID}/${IMAGE_JOB_NAME}:${IMAGE_TAG}"
 SERVICE_ACCOUNT="${SERVICE_ACCOUNT:-nostr-atlas-crawler@${PROJECT_ID}.iam.gserviceaccount.com}"
 CREATE_SCHEDULER="${CREATE_SCHEDULER:-true}"
-SCHEDULER_JOB_NAME="${SCHEDULER_JOB_NAME:-nostr-atlas-projection-daily}"
+SCHEDULER_JOB_NAME="${SCHEDULER_JOB_NAME:-nostr-atlas-projection-hourly}"
 SCHEDULER_REGION="${SCHEDULER_REGION:-${REGION}}"
-SCHEDULE="${SCHEDULE:-0 8 * * *}"
+SCHEDULE="${SCHEDULE:-30 * * * *}"
 SCHEDULE_TIME_ZONE="${SCHEDULE_TIME_ZONE:-Etc/UTC}"
 SCHEDULER_SERVICE_ACCOUNT="${SCHEDULER_SERVICE_ACCOUNT:-nostr-atlas-scheduler@${PROJECT_ID}.iam.gserviceaccount.com}"
 FIRESTORE_DATABASE="${FIRESTORE_DATABASE:-(default)}"
@@ -126,19 +126,27 @@ if [ "${CREATE_SCHEDULER}" = "true" ]; then
     echo "Created Cloud Scheduler job ${SCHEDULER_JOB_NAME} (${SCHEDULE} ${SCHEDULE_TIME_ZONE})."
   fi
 
-  PREVIOUS_SCHEDULER_JOB_NAME="${PREVIOUS_SCHEDULER_JOB_NAME:-relay-directory-projection-daily}"
-  if [ "${PREVIOUS_SCHEDULER_JOB_NAME}" != "${SCHEDULER_JOB_NAME}" ] \
-    && gcloud scheduler jobs describe "${PREVIOUS_SCHEDULER_JOB_NAME}" \
-      --location="${SCHEDULER_REGION}" >/dev/null 2>&1; then
-    PREVIOUS_SCHEDULER_STATE="$(gcloud scheduler jobs describe "${PREVIOUS_SCHEDULER_JOB_NAME}" \
-      --location="${SCHEDULER_REGION}" \
-      --format='value(state)')"
-    if [ "${PREVIOUS_SCHEDULER_STATE}" = "ENABLED" ]; then
-      gcloud scheduler jobs pause "${PREVIOUS_SCHEDULER_JOB_NAME}" \
-        --location="${SCHEDULER_REGION}"
-      echo "Paused previous Cloud Scheduler job ${PREVIOUS_SCHEDULER_JOB_NAME}."
+  # The hourly job replaces both the current daily scheduler and the older name.
+  # Pausing only the legacy default would leave nostr-atlas-projection-daily firing at 08:00.
+  for PREVIOUS_SCHEDULER_JOB_NAME in \
+    ${PREVIOUS_SCHEDULER_JOB_NAME:-relay-directory-projection-daily} \
+    nostr-atlas-projection-daily
+  do
+    if [ "${PREVIOUS_SCHEDULER_JOB_NAME}" = "${SCHEDULER_JOB_NAME}" ]; then
+      continue
     fi
-  fi
+    if gcloud scheduler jobs describe "${PREVIOUS_SCHEDULER_JOB_NAME}" \
+      --location="${SCHEDULER_REGION}" >/dev/null 2>&1; then
+      PREVIOUS_SCHEDULER_STATE="$(gcloud scheduler jobs describe "${PREVIOUS_SCHEDULER_JOB_NAME}" \
+        --location="${SCHEDULER_REGION}" \
+        --format='value(state)')"
+      if [ "${PREVIOUS_SCHEDULER_STATE}" = "ENABLED" ]; then
+        gcloud scheduler jobs pause "${PREVIOUS_SCHEDULER_JOB_NAME}" \
+          --location="${SCHEDULER_REGION}"
+        echo "Paused previous Cloud Scheduler job ${PREVIOUS_SCHEDULER_JOB_NAME}."
+      fi
+    fi
+  done
 fi
 
 if [ "${RUN_AFTER_DEPLOY:-false}" = "true" ]; then

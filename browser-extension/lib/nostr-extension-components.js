@@ -20228,12 +20228,19 @@
     if (!videoId || !YOUTUBE_ID.test(videoId)) return null;
     return `https://www.youtube.com/watch?v=${videoId}`;
   }
+  function isTrackingParam(key) {
+    const name = key.toLowerCase();
+    return name.startsWith("utm_") || TRACKING_PARAMS.has(name);
+  }
   function canonicalGeneric(url) {
     const host = stripMobileHost(url.hostname);
     if (!host) return null;
     const port = url.port ? `:${url.port}` : "";
     const pathname = url.pathname.replace(/\/+/g, "/").replace(/\/+$/, "");
     const params = new URLSearchParams(url.search);
+    for (const key of [...params.keys()]) {
+      if (isTrackingParam(key)) params.delete(key);
+    }
     params.sort();
     const query = params.toString();
     return `https://${host}${port}${pathname}${query ? `?${query}` : ""}`;
@@ -20249,7 +20256,7 @@
     if (url.protocol !== "http:" && url.protocol !== "https:") return null;
     return canonicalStatus(url) || canonicalVideo(url) || canonicalGeneric(url);
   }
-  var STATUS_HOSTS, STATUS_PATH, YOUTUBE_HOSTS, YOUTUBE_ID;
+  var STATUS_HOSTS, STATUS_PATH, YOUTUBE_HOSTS, YOUTUBE_ID, TRACKING_PARAMS;
   var init_url_canonical = __esm({
     "backend/nostr-pulse/url-canonical.js"() {
       "use strict";
@@ -20266,6 +20273,7 @@
       STATUS_PATH = /^\/([^/]+)\/status\/(\d+)\/?$/;
       YOUTUBE_HOSTS = /* @__PURE__ */ new Set(["www.youtube.com", "youtube.com", "m.youtube.com"]);
       YOUTUBE_ID = /^[A-Za-z0-9_-]{11}$/;
+      TRACKING_PARAMS = /* @__PURE__ */ new Set(["fbclid", "gclid", "mc_cid"]);
     }
   });
 
@@ -20776,6 +20784,9 @@
     resolveNip05: () => resolveNip05,
     zapATagValues: () => zapATagValues
   });
+  function usesDirectoryProfiles(actionId, kind) {
+    return Boolean(actionId) && kind !== "youtube";
+  }
   function newestVerifiedProfile(events, authorId) {
     return [...events].map((candidate) => getVerifiedProfileEvent(candidate, authorId)).filter((candidate) => candidate !== null).sort(
       (left, right) => right.created_at - left.created_at || left.id.localeCompare(right.id)
@@ -20794,7 +20805,7 @@
     }
     return events;
   }
-  function cacheVerifiedProfiles(events, requestedIds, relayList) {
+  function cacheVerifiedProfiles(events, requestedIds, relayList, source = "relay") {
     for (const event of events) {
       const candidate = event;
       const verifiedEvent = getVerifiedProfileEvent(
@@ -20803,12 +20814,53 @@
       );
       if (!verifiedEvent) continue;
       if (!requestedIds.has(verifiedEvent.pubkey.toLowerCase())) continue;
-      const cacheKey = profileCacheKey(verifiedEvent.pubkey, relayList);
+      const cacheKey = profileCacheKey(verifiedEvent.pubkey, relayList, source);
       const cached = profileCache.get(cacheKey);
       if (!cached || verifiedEvent.created_at > cached.created_at || verifiedEvent.created_at === cached.created_at && verifiedEvent.id < cached.id) {
         profileCache.set(cacheKey, verifiedEvent);
       }
     }
+  }
+  async function actionScopedProfiles(authorIds, relayList, actionId, kind) {
+    const found = /* @__PURE__ */ new Map();
+    const requestedIds = new Set(authorIds.map((id) => id.toLowerCase()));
+    const transport = getRelayTransport();
+    const ids = [...requestedIds];
+    for (let offset = 0; offset < ids.length; offset += PROFILE_QUERY_BATCH_SIZE) {
+      const batch = ids.slice(offset, offset + PROFILE_QUERY_BATCH_SIZE);
+      let events = [];
+      if (kind !== "youtube" && transport?.getProfiles) {
+        events = await transport.getProfiles(actionId, batch);
+      } else if (transport) {
+        events = await transport.query(
+          relayList,
+          { authors: batch, kinds: [0], limit: batch.length },
+          actionId
+        );
+      } else {
+        events = await lookupProfilesOutbox(batch, relayList);
+      }
+      cacheVerifiedProfiles(
+        events,
+        requestedIds,
+        relayList,
+        kind === "youtube" ? "relay" : "directory"
+      );
+      for (const event of events) {
+        const candidate = event;
+        const verified = getVerifiedProfileEvent(candidate, candidate?.pubkey || "");
+        if (!verified || !requestedIds.has(verified.pubkey.toLowerCase())) continue;
+        const id = verified.pubkey.toLowerCase();
+        const previous = found.get(id);
+        if (!previous || verified.created_at > previous.created_at || verified.created_at === previous.created_at && verified.id < previous.id) {
+          found.set(id, verified);
+        }
+      }
+    }
+    return authorIds.map((id) => ({
+      id,
+      profile: found.get(id.toLowerCase()) || null
+    }));
   }
   function zapATagValues(pubkey, url) {
     return zapFilterUrls(url).map((value) => `39735:${pubkey}:${value}`);
@@ -21002,7 +21054,7 @@
       ZAP_PROVIDER_NEGATIVE_TTL_MS = 30 * 1e3;
       ZAP_RECEIPT_POLL_TIMEOUT_MS = 10 * 60 * 1e3;
       zapProviderCache = {};
-      profileCacheKey = (authorId, relays) => {
+      profileCacheKey = (authorId, relays, source = "relay") => {
         const normalizedRelays = Array.from(
           new Set(
             relays.map((relay) => {
@@ -21014,7 +21066,7 @@
             })
           )
         ).sort();
-        return `${authorId.toLowerCase()}|${normalizedRelays.join(",")}`;
+        return `${source}|${authorId.toLowerCase()}|${normalizedRelays.join(",")}`;
       };
       getVerifiedProfileEvent = (event, expectedAuthorId) => {
         const profile = cloneVerifiedEvent(event);
@@ -21024,13 +21076,20 @@
         }
         return profile;
       };
-      getProfileMetadata = async (authorId, relays, actionId) => {
+      getProfileMetadata = async (authorId, relays, actionId, kind) => {
         const relayList = relays && relays.length > 0 ? relays : [...DEFAULT_RELAYS];
-        const cacheKey = profileCacheKey(authorId, relayList);
-        const cached = profileCache.get(cacheKey);
-        if (cached) return cached;
+        const directoryLookup = usesDirectoryProfiles(actionId, kind);
+        const cacheKey = profileCacheKey(
+          authorId,
+          relayList,
+          directoryLookup ? "directory" : "relay"
+        );
+        if (!directoryLookup) {
+          const cached = profileCache.get(cacheKey);
+          if (cached) return cached;
+        }
         const transport = getRelayTransport();
-        if (actionId && transport?.getProfiles) {
+        if (directoryLookup && transport?.getProfiles) {
           const events = await transport.getProfiles(actionId, [authorId]);
           const event2 = newestVerifiedProfile(events, authorId);
           if (event2) profileCache.set(cacheKey, event2);
@@ -21054,8 +21113,9 @@
       };
       PROFILE_QUERY_BATCH_SIZE = 50;
       PROFILE_LOOKUP_CONCURRENCY = 5;
-      getBatchedProfileMetadata = async (authorIds, relays, actionId) => {
+      getBatchedProfileMetadata = async (authorIds, relays, actionId, kind) => {
         const relayList = relays && relays.length > 0 ? relays : [...DEFAULT_RELAYS];
+        if (actionId) return actionScopedProfiles(authorIds, relayList, actionId, kind);
         const uncachedIds = Array.from(
           new Set(
             authorIds.map((id) => id.toLowerCase()).filter(
@@ -21078,14 +21138,8 @@
             kinds: [0],
             limit: batch.length
           };
-          if (actionId && transport?.getProfiles) {
-            cacheVerifiedProfiles(
-              await transport.getProfiles(actionId, batch),
-              requestedIds,
-              relayList
-            );
-          } else if (transport) {
-            const events = actionId ? await transport.query(relayList, filter, actionId) : await transport.query(relayList, filter);
+          if (transport) {
+            const events = await transport.query(relayList, filter);
             cacheVerifiedProfiles(events, requestedIds, relayList);
           } else {
             const events = await lookupProfilesOutbox(batch, relayList);
@@ -25411,10 +25465,10 @@
       const user = await this.resolveNDKUser(identifier);
       return user ? this.fetchZaps(user) : 0;
     }
-    async getProfile(user, relays = this.getRelays()) {
+    async getProfile(user, relays = this.getRelays(), actionId, kind) {
       if (!user) return null;
       const transport = getRelayTransport();
-      const event = transport ? await getProfileMetadata(user.pubkey, relays) : await fetchProfileOutbox(user.pubkey, relays);
+      const event = transport ? await getProfileMetadata(user.pubkey, relays, actionId, kind) : await fetchProfileOutbox(user.pubkey, relays);
       if (!event) return null;
       try {
         const profile = profileFromEvent(new NDKEvent(this.ndk, event));
@@ -25900,8 +25954,10 @@ ${url}`;
     if (isError && !compact) {
       return renderError(errorMessage || "");
     }
-    const iconContent = getThumbsUpIcon(isLiked, theme);
-    const textContent = compact ? "" : isLiked ? `<span>Liked</span>` : `<span>${escapeHtml(buttonText)}</span>`;
+    const liked = isLiked === true;
+    const unknown = isLiked === null;
+    const iconContent = getThumbsUpIcon(liked, theme);
+    const textContent = compact || unknown ? "" : liked ? `<span>Liked</span>` : `<span>${escapeHtml(buttonText)}</span>`;
     return renderContainer(
       iconContent,
       textContent,
@@ -25942,13 +25998,16 @@ ${url}`;
       const canOpenLikers = hasLikes && !compact;
       countHtml = `<span class="like-count${canOpenLikers ? " clickable" : ""}"${canOpenLikers ? ' role="button" tabindex="0" aria-label="View likers"' : ""}>${countText}</span>`;
     }
-    const buttonClass = isLiked ? "nostr-like-button liked" : "nostr-like-button";
+    const liked = isLiked === true;
+    const unknown = isLiked === null;
+    const buttonClass = liked ? "nostr-like-button liked" : "nostr-like-button";
     const disabledAttrs = isLoading ? ' disabled aria-busy="true"' : "";
-    const actionLabel = isError ? "Nostr Like failed. Select to retry." : isLiked ? "Unlike this post with Nostr" : "Like this post with Nostr";
+    const actionLabel = isError ? "Nostr Like failed. Select to retry." : unknown ? "Like state unknown" : liked ? "Unlike this post with Nostr" : "Like this post with Nostr";
+    const pressed = unknown ? ' aria-pressed="mixed"' : liked ? ' aria-pressed="true"' : ' aria-pressed="false"';
     const helpIconHtml = compact ? "" : `<button type="button" class="help-icon" aria-label="What is a like?" title="What is a like?">?</button>`;
     return `
     <div class="nostr-like-button-container">
-      <button type="button" class="${buttonClass}" aria-label="${actionLabel}" title="${actionLabel}"${disabledAttrs}${isLiked ? ' aria-pressed="true"' : ' aria-pressed="false"'}>
+      <button type="button" class="${buttonClass}" aria-label="${actionLabel}" title="${actionLabel}"${disabledAttrs}${pressed}>
         ${iconContent}
         ${isLoading && !compact ? '<span class="button-text-skeleton"></span>' : textContent}
         ${compact ? countHtml : ""}
@@ -26656,6 +26715,117 @@ ${url}`;
   }
 
   // src/nostr-like-button/like-utils.ts
+  var DIRECTORY_WRITE_ERROR = "Directory did not store the reaction";
+  var LOCAL_REACTION_KEY = "nostr-components:last-reaction";
+  var LOCAL_REACTION_LIMIT = 20;
+  function isDirectoryWriteError(error) {
+    return error instanceof Error && error.message === DIRECTORY_WRITE_ERROR;
+  }
+  function reactionStorage() {
+    if (typeof window === "undefined") return null;
+    try {
+      return window.localStorage;
+    } catch {
+      return null;
+    }
+  }
+  function reactionTargetUrl(event) {
+    if (!Array.isArray(event?.tags)) return null;
+    const tag = event.tags.find(
+      (item) => Array.isArray(item) && item[0] === "i" && typeof item[1] === "string"
+    );
+    return Array.isArray(tag) ? tag[1] : null;
+  }
+  function readLocalReactions() {
+    const storage = reactionStorage();
+    if (!storage) return [];
+    try {
+      const parsed = JSON.parse(storage.getItem(LOCAL_REACTION_KEY) || "[]");
+      if (!Array.isArray(parsed)) return [];
+      return parsed.filter((row) => !!row && typeof row.url === "string" && typeof row.pubkey === "string" && typeof row.content === "string" && typeof row.id === "string" && Number.isFinite(row.created_at));
+    } catch {
+      return [];
+    }
+  }
+  function writeLocalReactions(reactions) {
+    const storage = reactionStorage();
+    if (!storage) return;
+    try {
+      storage.setItem(
+        LOCAL_REACTION_KEY,
+        JSON.stringify(reactions.slice(0, LOCAL_REACTION_LIMIT))
+      );
+    } catch {
+    }
+  }
+  function rememberLocalReaction(event) {
+    if (getRelayTransport()) return;
+    const url = reactionTargetUrl(event);
+    const pubkey = typeof event.pubkey === "string" ? event.pubkey.toLowerCase() : "";
+    const id = typeof event.id === "string" ? event.id : "";
+    if (!url || !pubkey || !id || !Number.isFinite(event.created_at)) return;
+    const next = readLocalReactions().filter(
+      (row) => !(row.url === url && row.pubkey === pubkey)
+    );
+    next.unshift({
+      url,
+      pubkey,
+      content: typeof event.content === "string" ? event.content : "",
+      id,
+      created_at: Number(event.created_at)
+    });
+    writeLocalReactions(next);
+  }
+  function forgetLocalReaction(id) {
+    writeLocalReactions(readLocalReactions().filter((row) => row.id !== id));
+  }
+  function pageReactionUrls(url) {
+    const urls = new Set(likeFilterUrls(url));
+    const tag = likeTagUrl(url);
+    if (tag) urls.add(tag);
+    if (url) urls.add(url);
+    return urls;
+  }
+  function readLocalReaction(url, pubkey) {
+    const urls = pageReactionUrls(url);
+    const normalized = pubkey.toLowerCase();
+    return readLocalReactions().find(
+      (row) => row.pubkey === normalized && urls.has(row.url)
+    ) ?? null;
+  }
+  function restoredViewerLiked(url, likeDetails, pubkey) {
+    const urls = pageReactionUrls(url);
+    const normalized = pubkey?.toLowerCase() || null;
+    const local = readLocalReactions().filter((row) => urls.has(row.url) && (!normalized || row.pubkey === normalized)).sort((a, b) => b.created_at - a.created_at || (a.id < b.id ? 1 : -1))[0];
+    const viewer = normalized || local?.pubkey || null;
+    if (!viewer) return null;
+    const relay = likeDetails.find(
+      (detail) => detail.authorPubkey.toLowerCase() === viewer
+    );
+    const relayAt = relay ? Math.floor(relay.date.getTime() / 1e3) : null;
+    if (relay && (local == null || relayAt >= local.created_at)) {
+      return relay.content === "+" || relay.content === "";
+    }
+    if (local) return local.content === "+" || local.content === "";
+    return false;
+  }
+  function latestViewerReaction(events) {
+    let latest = null;
+    for (const event of events) {
+      if (!event) continue;
+      latest = newerReaction(latest, event);
+    }
+    return latest;
+  }
+  function newerReaction(current, candidate) {
+    if (!candidate) return current;
+    if (!current) return candidate;
+    const createdAt = Number(candidate.created_at);
+    const latestAt = Number(current.created_at);
+    if (createdAt > latestAt) return candidate;
+    if (createdAt < latestAt) return current;
+    return String(candidate.id || "") > String(current.id || "") ? candidate : current;
+  }
   async function fetchCachedLikeStateForUrl(url, relays) {
     const transport = getRelayTransport();
     if (!transport?.getCachedLikeState) return null;
@@ -26718,6 +26888,16 @@ ${url}`;
       return false;
     }
     try {
+      const transport = getRelayTransport();
+      if (transport?.getLikeState) {
+        try {
+          const state = await transport.getLikeState(relays, filterUrls[0]);
+          return state?.isLiked === true;
+        } catch (error) {
+          console.error("Nostr-Components: Like button: Error checking user like status", error);
+          return false;
+        }
+      }
       const filter = {
         kinds: [17],
         authors: [userPubkey],
@@ -26725,14 +26905,22 @@ ${url}`;
         "#i": filterUrls,
         limit: 1
       };
-      const transport = getRelayTransport();
       const events = transport ? await transport.query(relays, filter) : await pool.querySync(relays, filter);
-      if (events.length === 0) return false;
-      const latest = events[0];
+      if (!Array.isArray(events)) {
+        throw new Error("Could not check whether this page is already liked");
+      }
+      const local = readLocalReaction(url, userPubkey);
+      const echoed = !!local && events.some((event) => event?.id === local.id);
+      if (local && echoed) forgetLocalReaction(local.id);
+      const latest = newerReaction(
+        latestViewerReaction(events),
+        echoed ? null : local
+      );
+      if (!latest) return false;
       return latest.content === "+" || latest.content === "";
     } catch (error) {
       console.error("Nostr-Components: Like button: Error checking user like status", error);
-      return false;
+      throw error instanceof Error ? error : new Error(String(error));
     } finally {
       pool.close(relays);
     }
@@ -26751,6 +26939,7 @@ ${url}`;
       return;
     }
     await publishWithNdk();
+    rememberLocalReaction(event);
   }
   async function publishToWriteRelays(event, baseRelays) {
     if (getRelayTransport() || !event.pubkey) return;
@@ -27174,6 +27363,7 @@ ${url}`;
   }
 
   // src/nostr-like-button/nostr-like.ts
+  init_nostr_login_service();
   init_relay_transport();
   init_relay_routing();
   init_url_tags();
@@ -27251,6 +27441,8 @@ ${url}`;
     actionSeq = 0;
     isResyncingLikeCount = false;
     needsResyncLikeCount = false;
+    /** created_at of the reaction just published. A directory count older than this is ignored. */
+    pendingReactionAt = null;
     constructor() {
       super();
     }
@@ -27280,6 +27472,7 @@ ${url}`;
       if (name === "url" || name === "text") {
         if (name === "url") {
           this.actionSeq++;
+          this.pendingReactionAt = null;
         }
         this.likeActionStatus.set(2 /* Ready */);
         this.likeListStatus.set(1 /* Loading */);
@@ -27360,15 +27553,20 @@ ${url}`;
         this.currentUrl = likeTagUrl(this.getActionUrl()) || "";
       }
     }
-    async updateLikeCount() {
+    async updateLikeCount(options) {
       const seq = ++this.loadSeq;
+      const pageUrl = this.getActionUrl();
+      if (restoredViewerLiked(pageUrl, [], getCachedPublicKey()) === true) {
+        this.isLiked = true;
+      }
       try {
         await this.ensureNostrConnected();
         if (seq !== this.loadSeq) return;
-        const pageUrl = this.getActionUrl();
         this.currentUrl = likeTagUrl(pageUrl) || "";
-        this.likeListStatus.set(1 /* Loading */);
-        this.render();
+        if (!options?.quiet) {
+          this.likeListStatus.set(1 /* Loading */);
+          this.render();
+        }
         try {
           const cachedIsLiked = await fetchCachedLikeStateForUrl(
             this.currentUrl,
@@ -27384,10 +27582,9 @@ ${url}`;
         }
         const result = await fetchLikesForUrl(pageUrl, this.getRelays());
         if (seq !== this.loadSeq) return;
-        this.likeCount = clampLikeCount(result.totalCount);
-        if (typeof result.isLiked === "boolean") {
-          this.isLiked = result.isLiked;
-        }
+        this.applyRefreshedCount(result);
+        await this.applyViewerLike(pageUrl, result, seq);
+        if (seq !== this.loadSeq) return;
         this.cachedLikeDetails = result;
         this.likeListStatus.set(2 /* Ready */);
       } catch (error) {
@@ -27399,6 +27596,32 @@ ${url}`;
           this.render();
         }
       }
+    }
+    applyRefreshedCount(result) {
+      const pending = this.pendingReactionAt;
+      const activityAt = result.activityAt;
+      const directoryCount = activityAt !== void 0;
+      const confirmed = typeof activityAt === "number" && pending != null && activityAt >= pending;
+      if (pending != null && directoryCount && !confirmed) return;
+      this.likeCount = clampLikeCount(result.totalCount);
+      this.pendingReactionAt = null;
+    }
+    async applyViewerLike(pageUrl, result, seq) {
+      if (result.isLiked === null) {
+        this.isLiked = null;
+        return;
+      }
+      if (typeof result.isLiked === "boolean") {
+        this.isLiked = result.isLiked;
+        return;
+      }
+      let decided = restoredViewerLiked(pageUrl, result.likeDetails, getCachedPublicKey());
+      if (decided === null && hasConnectedSigner()) {
+        const pubkey = await getPublicKey2();
+        if (seq !== this.loadSeq) return;
+        decided = restoredViewerLiked(pageUrl, result.likeDetails, pubkey);
+      }
+      if (decided !== null) this.isLiked = decided;
     }
     queueAuthoritativeCountResync() {
       this.needsResyncLikeCount = true;
@@ -27429,6 +27652,20 @@ ${url}`;
       const errorMessage = error instanceof Error ? error.message : fallbackMessage;
       this.likeActionStatus.set(3 /* Error */, errorMessage);
       this.queueAuthoritativeCountResync();
+    }
+    failLikeMutation(error, snapshot, didApplyOptimisticUpdate, fallbackMessage) {
+      if (didApplyOptimisticUpdate && isDirectoryWriteError(error)) {
+        const errorMessage = error instanceof Error ? error.message : fallbackMessage;
+        console.warn("[NostrLike]", errorMessage);
+        this.likeActionStatus.set(2 /* Ready */);
+        return;
+      }
+      this.handleLikeMutationFailure(
+        error,
+        snapshot,
+        didApplyOptimisticUpdate,
+        fallbackMessage
+      );
     }
     async #handleLikeClick() {
       if (this.likeActionStatus.get() === 1 /* Loading */) return;
@@ -27523,16 +27760,12 @@ ${url}`;
         void publishToWriteRelays(signedEvent, this.getRelays()).catch((error) => {
           console.warn("[NostrLike] Failed to publish to write relays:", error);
         });
-        await this.updateLikeCount();
+        this.pendingReactionAt = Number(signedEvent.created_at);
+        await this.updateLikeCount({ quiet: true });
         this.likeActionStatus.set(2 /* Ready */);
       } catch (error) {
         console.error("[NostrLike] Failed to like:", error);
-        this.handleLikeMutationFailure(
-          error,
-          rollbackSnapshot,
-          didApplyOptimisticUpdate,
-          "Failed to like"
-        );
+        this.failLikeMutation(error, rollbackSnapshot, didApplyOptimisticUpdate, "Failed to like");
       } finally {
         this.render();
       }
@@ -27570,16 +27803,12 @@ ${url}`;
         void publishToWriteRelays(signedEvent, this.getRelays()).catch((error) => {
           console.warn("[NostrLike] Failed to publish to write relays:", error);
         });
-        await this.updateLikeCount();
+        this.pendingReactionAt = Number(signedEvent.created_at);
+        await this.updateLikeCount({ quiet: true });
         this.likeActionStatus.set(2 /* Ready */);
       } catch (error) {
         console.error("[NostrLike] Failed to unlike:", error);
-        this.handleLikeMutationFailure(
-          error,
-          rollbackSnapshot,
-          didApplyOptimisticUpdate,
-          "Failed to unlike"
-        );
+        this.failLikeMutation(error, rollbackSnapshot, didApplyOptimisticUpdate, "Failed to unlike");
       } finally {
         this.render();
       }
@@ -27685,11 +27914,13 @@ ${url}`;
       npub: npub2,
       pubkey,
       nip05,
-      relays
+      relays,
+      actionId,
+      kind
     }) {
       const user = await this.nostrService.resolveNDKUser({ npub: npub2, pubkey, nip05 });
       if (!user) throw new Error("Unable to resolve user from provided identifier");
-      const profile = await this.nostrService.getProfile(user, relays);
+      const profile = await this.nostrService.getProfile(user, relays, actionId, kind);
       return { user, profile: profile ?? null };
     }
   };
@@ -27769,11 +28000,14 @@ ${url}`;
       }
       this.userStatus.set(1 /* Loading */);
       try {
+        const trusted = getTrustedActionContext(this);
         const { user, profile } = await this.resolver.resolveUser({
           npub: this.getAttribute("npub"),
           pubkey: this.getAttribute("pubkey"),
           nip05: this.getAttribute("nip05"),
-          relays: this.getRelays()
+          relays: this.getRelays(),
+          actionId: trusted?.actionId,
+          kind: trusted?.kind
         });
         if (seq !== this.loadSeq) return;
         if (profile == null) {
@@ -28748,7 +28982,7 @@ ${url}`;
   `;
   }
   async function openZappersDialog(params) {
-    const { zapDetails, theme = "light", relays, actionId } = params;
+    const { zapDetails, theme = "light", relays, actionId, kind } = params;
     injectZappersDialogStyles(theme);
     if (!customElements.get("dialog-component")) {
       await customElements.whenDefined("dialog-component");
@@ -28778,7 +29012,8 @@ ${url}`;
         dialog,
         zapDetails,
         relays,
-        actionId
+        actionId,
+        kind
       );
     }
     return dialogComponent;
@@ -28805,7 +29040,7 @@ ${url}`;
     </div>
   `;
   }
-  async function enhanceZapDetailsProgressively(dialog, zapDetails, relays, actionId) {
+  async function enhanceZapDetailsProgressively(dialog, zapDetails, relays, actionId, kind) {
     const zappersList = dialog.querySelector(".zappers-list");
     if (!zappersList) return;
     const uniqueAuthorIds = [
@@ -28822,7 +29057,8 @@ ${url}`;
       const profileResults = await getBatchedProfileMetadata(
         uniqueAuthorIds,
         relays,
-        actionId
+        actionId,
+        kind
       );
       const profileMap = /* @__PURE__ */ new Map();
       profileResults.forEach((result) => {
@@ -28889,11 +29125,12 @@ ${url}`;
         dialog,
         zapDetails,
         relays,
-        actionId
+        actionId,
+        kind
       );
     }
   }
-  async function enhanceZapDetailsIndividually(dialog, zapDetails, relays, actionId) {
+  async function enhanceZapDetailsIndividually(dialog, zapDetails, relays, actionId, kind) {
     const zappersList = dialog.querySelector(".zappers-list");
     if (!zappersList) return;
     const profileCache2 = /* @__PURE__ */ new Map();
@@ -28925,7 +29162,8 @@ ${url}`;
         const profileMetadata = await getProfileMetadata2(
           zap.authorPubkey,
           relays,
-          actionId
+          actionId,
+          kind
         );
         const profileContent = extractProfileMetadataContent(profileMetadata);
         const npub2 = hexToNpub(zap.authorPubkey);
@@ -29817,13 +30055,15 @@ ${url}`;
       }
       try {
         const transport = getRelayTransport();
-        const actionId = getTrustedActionContext(this)?.actionId;
+        const trusted = getTrustedActionContext(this);
+        const actionId = trusted?.actionId;
         const zapDetails = actionId && transport?.listZaps ? await transport.listZaps(actionId) : this.#cachedZapDetails;
         await openZappersDialog({
           zapDetails,
           theme: this.theme === "dark" ? "dark" : "light",
           relays: this.getRelays(),
-          actionId
+          actionId,
+          kind: trusted?.kind
         });
       } catch (error) {
         console.error("Nostr-Components: Zap button: Error opening zappers dialog", error);

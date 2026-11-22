@@ -41,7 +41,11 @@ const zapProviderCache: Record<
   { value: ZapProviderInfo | null; expiresAt: number }
 > = {};
 
-const profileCacheKey = (authorId: string, relays: string[]) => {
+const profileCacheKey = (
+  authorId: string,
+  relays: string[],
+  source: 'relay' | 'directory' = 'relay',
+) => {
   const normalizedRelays = Array.from(
     new Set(
       relays.map(relay => {
@@ -53,7 +57,7 @@ const profileCacheKey = (authorId: string, relays: string[]) => {
       }),
     ),
   ).sort();
-  return `${authorId.toLowerCase()}|${normalizedRelays.join(',')}`;
+  return `${source}|${authorId.toLowerCase()}|${normalizedRelays.join(',')}`;
 };
 
 const getVerifiedProfileEvent = (
@@ -71,18 +75,35 @@ const getVerifiedProfileEvent = (
   return profile;
 };
 
+export type ProfileActionKind = 'x' | 'youtube';
+
+function usesDirectoryProfiles(actionId?: string, kind?: ProfileActionKind) {
+  return Boolean(actionId) && kind !== 'youtube';
+}
+
 export const getProfileMetadata = async (
   authorId: string,
   relays?: string[],
   actionId?: string,
+  kind?: ProfileActionKind,
 ) => {
   const relayList = relays && relays.length > 0 ? relays : [...DEFAULT_RELAYS];
-  const cacheKey = profileCacheKey(authorId, relayList);
-  const cached = profileCache.get(cacheKey);
-  if (cached) return cached;
+  const directoryLookup = usesDirectoryProfiles(actionId, kind);
+  const cacheKey = profileCacheKey(
+    authorId,
+    relayList,
+    directoryLookup ? 'directory' : 'relay',
+  );
+  // An X action id must reach the directory lookup. A profile cached from a
+  // relay query has no action id and would skip that call. YouTube creators
+  // are not directory identities, so their profiles stay on relays.
+  if (!directoryLookup) {
+    const cached = profileCache.get(cacheKey);
+    if (cached) return cached;
+  }
 
   const transport = getRelayTransport();
-  if (actionId && transport?.getProfiles) {
+  if (directoryLookup && transport?.getProfiles) {
     const events = await transport.getProfiles(actionId, [authorId]);
     const event = newestVerifiedProfile(events, authorId);
     if (event) profileCache.set(cacheKey, event);
@@ -141,6 +162,7 @@ function cacheVerifiedProfiles(
   events: unknown[],
   requestedIds: Set<string>,
   relayList: string[],
+  source: 'relay' | 'directory' = 'relay',
 ) {
   for (const event of events) {
     const candidate = event as Partial<Event> | null;
@@ -151,7 +173,7 @@ function cacheVerifiedProfiles(
     if (!verifiedEvent) continue;
     if (!requestedIds.has(verifiedEvent.pubkey.toLowerCase())) continue;
 
-    const cacheKey = profileCacheKey(verifiedEvent.pubkey, relayList);
+    const cacheKey = profileCacheKey(verifiedEvent.pubkey, relayList, source);
     const cached = profileCache.get(cacheKey);
     if (
       !cached ||
@@ -164,12 +186,65 @@ function cacheVerifiedProfiles(
   }
 }
 
+async function actionScopedProfiles(
+  authorIds: string[],
+  relayList: string[],
+  actionId: string,
+  kind?: ProfileActionKind,
+) {
+  const found = new Map<string, Event>();
+  const requestedIds = new Set(authorIds.map(id => id.toLowerCase()));
+  const transport = getRelayTransport();
+  const ids = [...requestedIds];
+  for (let offset = 0; offset < ids.length; offset += PROFILE_QUERY_BATCH_SIZE) {
+    const batch = ids.slice(offset, offset + PROFILE_QUERY_BATCH_SIZE);
+    let events: unknown[] = [];
+    if (kind !== 'youtube' && transport?.getProfiles) {
+      events = await transport.getProfiles(actionId, batch);
+    } else if (transport) {
+      events = await transport.query(
+        relayList,
+        { authors: batch, kinds: [0], limit: batch.length },
+        actionId,
+      );
+    } else {
+      events = await lookupProfilesOutbox(batch, relayList);
+    }
+    cacheVerifiedProfiles(
+      events,
+      requestedIds,
+      relayList,
+      kind === 'youtube' ? 'relay' : 'directory',
+    );
+    for (const event of events) {
+      const candidate = event as Partial<Event> | null;
+      const verified = getVerifiedProfileEvent(candidate, candidate?.pubkey || '');
+      if (!verified || !requestedIds.has(verified.pubkey.toLowerCase())) continue;
+      const id = verified.pubkey.toLowerCase();
+      const previous = found.get(id);
+      if (
+        !previous ||
+        verified.created_at > previous.created_at ||
+        (verified.created_at === previous.created_at && verified.id < previous.id)
+      ) {
+        found.set(id, verified);
+      }
+    }
+  }
+  return authorIds.map(id => ({
+    id,
+    profile: found.get(id.toLowerCase()) || null,
+  }));
+}
+
 export const getBatchedProfileMetadata = async (
   authorIds: string[],
   relays?: string[],
   actionId?: string,
+  kind?: ProfileActionKind,
 ) => {
   const relayList = relays && relays.length > 0 ? relays : [...DEFAULT_RELAYS];
+  if (actionId) return actionScopedProfiles(authorIds, relayList, actionId, kind);
   const uncachedIds = Array.from(
     new Set(
       authorIds.map(id => id.toLowerCase()).filter(
@@ -199,16 +274,8 @@ export const getBatchedProfileMetadata = async (
         kinds: [0],
         limit: batch.length,
       };
-      if (actionId && transport?.getProfiles) {
-        cacheVerifiedProfiles(
-          await transport.getProfiles(actionId, batch),
-          requestedIds,
-          relayList,
-        );
-      } else if (transport) {
-        const events = actionId
-          ? await transport.query(relayList, filter, actionId)
-          : await transport.query(relayList, filter);
+      if (transport) {
+        const events = await transport.query(relayList, filter);
         cacheVerifiedProfiles(events, requestedIds, relayList);
       } else {
         const events = await lookupProfilesOutbox(batch, relayList);
@@ -300,12 +367,8 @@ function relaysForSignedZap(relays: string[]): string[] {
 
 const signEvent = async (zapEvent: any, anon?: boolean) => {
   if (!anon) {
-    try {
-      await ensureInitialized();
-      return await signEventWithNostrLogin(zapEvent);
-    } catch {
-      /* A signer that looked available can still fail. The receipt is anonymous. */
-    }
+    await ensureInitialized();
+    return await signEventWithNostrLogin(zapEvent);
   }
   if (!zapEvent.tags.some((tag: string[]) => tag[0] === 'anon')) {
     zapEvent.tags.push(['anon']);
@@ -627,30 +690,129 @@ function readExtensionZapCache(events: unknown[]): ZapAmountResult | null {
   };
 }
 
-function zapRowsFromReceipts(
-  events: Array<{ created_at?: number }>,
+interface CountedReceipt {
+  id: string;
+  bolt11: string;
+  requestId: string;
+  createdAt: number;
+  amountMsats: number;
+  detail: ZapDetails;
+}
+
+function tagValue(tags: unknown, name: string): string {
+  if (!Array.isArray(tags)) return '';
+  const matches = tags.filter(
+    (tag) =>
+      Array.isArray(tag) &&
+      tag[0] === name &&
+      typeof tag[1] === 'string' &&
+      tag[1].length > 0,
+  );
+  return matches.length === 1 ? String(matches[0][1]) : '';
+}
+
+function receiptCreatedAt(event: unknown): number {
+  if (!event || typeof event !== 'object') return 0;
+  const createdAt = (event as { created_at?: unknown }).created_at;
+  return typeof createdAt === 'number' && Number.isFinite(createdAt) ? createdAt : 0;
+}
+
+function earlierReceipt(left: CountedReceipt, right: CountedReceipt): CountedReceipt {
+  if (left.createdAt !== right.createdAt) {
+    return left.createdAt < right.createdAt ? left : right;
+  }
+  return left.id.localeCompare(right.id) <= 0 ? left : right;
+}
+
+/**
+ * Receipts that share an event id, bolt11, or kind-9734 id are one payment,
+ * including when the link is only through a third copy.
+ */
+function distinctReceipts(rows: CountedReceipt[]): CountedReceipt[] {
+  const parent = rows.map((_, index) => index);
+  const find = (index: number): number => {
+    let root = index;
+    while (parent[root] !== root) root = parent[root];
+    while (parent[index] !== root) {
+      const next = parent[index];
+      parent[index] = root;
+      index = next;
+    }
+    return root;
+  };
+  const union = (left: number, right: number) => {
+    const leftRoot = find(left);
+    const rightRoot = find(right);
+    if (leftRoot !== rightRoot) parent[rightRoot] = leftRoot;
+  };
+  const connect = (groups: Map<string, number>, key: string, index: number) => {
+    if (!key) return;
+    const previous = groups.get(key);
+    if (previous === undefined) groups.set(key, index);
+    else union(previous, index);
+  };
+
+  const ids = new Map<string, number>();
+  const bolt11s = new Map<string, number>();
+  const requestIds = new Map<string, number>();
+  rows.forEach((row, index) => {
+    connect(ids, row.id, index);
+    connect(bolt11s, row.bolt11, index);
+    connect(requestIds, row.requestId, index);
+  });
+
+  const chosen = new Map<number, CountedReceipt>();
+  rows.forEach((row, index) => {
+    const root = find(index);
+    const current = chosen.get(root);
+    chosen.set(root, current ? earlierReceipt(current, row) : row);
+  });
+  return [...chosen.values()];
+}
+
+/**
+ * Validate kind 9735 receipts and count each payment once.
+ * Relays each return their own copy of a receipt, and a second signed
+ * receipt can repeat the same bolt11 or the same zap request.
+ */
+export function aggregateZapReceipts(
+  events: unknown[],
   pubkey: string,
   provider: ZapProviderInfo,
-  expectedATag: string | string[] | undefined,
+  expectedATag?: string | string[],
 ): { totalMsats: number; zapDetails: ZapDetails[] } {
-  let totalMsats = 0;
-  const zapDetails: ZapDetails[] = [];
+  const counted: CountedReceipt[] = [];
   for (const event of events) {
+    if (!event || typeof event !== 'object') continue;
     const validated = validateZapReceipt(event as Event, {
       recipientPubkey: pubkey,
       provider,
       expectedATag,
     });
     if (!validated.ok) continue;
-    totalMsats += validated.amountMsats;
-    zapDetails.push({
-      amount: validated.amountMsats / 1000,
-      date: new Date((event.created_at || 0) * 1000),
-      authorPubkey: validated.senderPubkey,
-      comment: validated.zapRequest.content,
+    const record = event as { id?: unknown; tags?: unknown };
+    const id = typeof record.id === 'string' ? record.id.toLowerCase() : '';
+    const createdAt = receiptCreatedAt(event);
+    counted.push({
+      id,
+      bolt11: tagValue(record.tags, 'bolt11'),
+      requestId: validated.zapRequest.id.toLowerCase(),
+      createdAt,
+      amountMsats: validated.amountMsats,
+      detail: {
+        amount: validated.amountMsats / 1000,
+        date: new Date(createdAt * 1000),
+        authorPubkey: validated.senderPubkey,
+        comment: validated.zapRequest.content,
+      },
     });
   }
-  zapDetails.sort((left, right) => right.date.getTime() - left.date.getTime());
+
+  const distinct = distinctReceipts(counted);
+  const zapDetails = distinct
+    .map((row) => row.detail)
+    .sort((left, right) => right.date.getTime() - left.date.getTime());
+  const totalMsats = distinct.reduce((sum, row) => sum + row.amountMsats, 0);
   return { totalMsats, zapDetails };
 }
 
@@ -684,7 +846,7 @@ async function fetchLibraryZapAmount({
   if (answered === 0) {
     throw new Error('No relay answered the zap query');
   }
-  const { totalMsats, zapDetails } = zapRowsFromReceipts(
+  const { totalMsats, zapDetails } = aggregateZapReceipts(
     events,
     pubkey,
     provider,
@@ -777,22 +939,14 @@ export const fetchTotalZapAmount = async ({
       return { totalAmount: 0, zapDetails: [] };
     }
 
-    for (const event of events) {
-      const validated = validateZapReceipt(event, {
-        recipientPubkey: pubkey,
-        provider,
-        expectedATag,
-      });
-      if (!validated.ok) continue;
-
-      totalAmount += validated.amountMsats;
-      zapDetails.push({
-        amount: validated.amountMsats / 1000, // convert from msats to sats
-        date: new Date(event.created_at * 1000),
-        authorPubkey: validated.senderPubkey,
-        comment: validated.zapRequest.content,
-      });
-    }
+    const aggregated = aggregateZapReceipts(
+      events,
+      pubkey,
+      provider,
+      expectedATag,
+    );
+    totalAmount += aggregated.totalMsats;
+    zapDetails.push(...aggregated.zapDetails);
   } catch (error) {
     if (transport) throw error;
     console.error("Nostr-Components: Zap button: Error fetching zap receipts", error);
