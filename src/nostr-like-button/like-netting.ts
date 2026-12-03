@@ -89,3 +89,8 @@ export function viewerIsLiked(likeDetails: LikeDetails[], pubkey: string): boole
   );
   return !!mine && isLikeContent(mine.content);
 }
+
+/** Keep likers modal consistent with the like counter semantics. */
+export function filterLikers(likeDetails: LikeDetails[]): LikeDetails[] {
+  return likeDetails.filter((detail) => isLikeContent(detail.content));
+}

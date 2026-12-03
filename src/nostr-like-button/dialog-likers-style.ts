@@ -99,11 +99,6 @@ export function getLikersDialogStyles(theme: 'light' | 'dark' = 'light'): string
       background: ${isDark ? 'rgba(74, 158, 255, 0.1)' : 'rgba(24, 119, 242, 0.1)'};
     }
 
-    .like-status.disliked {
-      color: #d32f2f;
-      background: rgba(211, 47, 47, 0.1);
-    }
-
     .no-likes {
       text-align: center;
       color: ${isDark ? '#b0b0b0' : '#65676b'};

@@ -38,6 +38,7 @@ import {
   rollbackOptimisticLikeState,
   type LikeUiState,
 } from './optimistic-state';
+import { filterLikers } from './like-netting';
 
 /**
  * <nostr-like-button>
@@ -569,7 +570,7 @@ export default class NostrLike extends NostrBaseComponent {
       // Import dialog dynamically to avoid circular dependencies
       const { openLikersDialog } = await import('./dialog-likers');
       await openLikersDialog({
-        likeDetails: this.cachedLikeDetails.likeDetails,
+        likeDetails: filterLikers(this.cachedLikeDetails.likeDetails),
         theme: this.theme === 'dark' ? 'dark' : 'light',
         relays: this.getRelays(),
       });

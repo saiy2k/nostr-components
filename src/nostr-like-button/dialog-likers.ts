@@ -71,9 +71,6 @@ function renderLikeEntry(like: EnhancedLikeDetails, index: number): string {
     ? `<img src="${profilePictureSafe}" alt="${authorNameSafe}" class="like-author-picture" />`
     : `<div class="like-author-picture-default">👤</div>`;
 
-  const isDislike = like.content === '-';
-  const statusText = isDislike ? 'Disliked' : 'Liked';
-  const statusClass = isDislike ? 'disliked' : 'liked';
   const authorNameHtml = njumpUrl
     ? `<a href="${njumpUrl}" target="_blank" rel="noopener noreferrer" class="like-author-link">
             ${authorNameSafe}
@@ -88,7 +85,7 @@ function renderLikeEntry(like: EnhancedLikeDetails, index: number): string {
           ${authorNameHtml}
           <div class="like-date">
             ${formatRelativeTime(Math.floor(like.date.getTime() / 1000))}
-            <span class="like-status ${statusClass}">${statusText}</span>
+            <span class="like-status liked">Liked</span>
           </div>
         </div>
       </div>
@@ -104,10 +101,6 @@ function renderSkeletonLikeEntry(
   npub: string,
   index: number,
 ): string {
-  const isDislike = like.content === '-';
-  const statusText = isDislike ? 'Disliked' : 'Liked';
-  const statusClass = isDislike ? 'disliked' : 'liked';
-
   return `
     <div class="like-entry skeleton-entry" data-like-index="${index}" data-author-pubkey="${escapeHtml(like.authorPubkey)}">
       <div class="like-author-info">
@@ -118,7 +111,7 @@ function renderSkeletonLikeEntry(
           </div>
           <div class="like-date">
             ${formatRelativeTime(Math.floor(like.date.getTime() / 1000))}
-            <span class="like-status ${statusClass}">${statusText}</span>
+            <span class="like-status liked">Liked</span>
           </div>
         </div>
       </div>
