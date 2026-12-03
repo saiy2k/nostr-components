@@ -22,5 +22,5 @@
 ## UI Tests
 
 - Test profile loading in dialog
-- Test reaction badges in likers dialog ("Liked" vs "Disliked")
+- Test likers dialog lists only current likes, each with a "Liked" badge
 - Test theme switching
