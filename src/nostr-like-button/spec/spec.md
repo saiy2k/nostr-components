@@ -14,7 +14,7 @@
 - Click button to like and optionally unlike later
 - If already liked, show confirmation dialog to unlike
 - Unlike publishes kind 17 event with '-' content
-- Click count to view individual likers/dislikers in modal
+- Click count to view current likers in modal
 - Progressive profile loading in likers dialog
 - Help icon/dialog that explain this component
 
@@ -49,7 +49,7 @@ Hint: Nip-45
 
 **Impact:**
 - The count is each pubkey's newest reaction and may not include every reaction
-- Likers/dislikers list may not show all contributors
+- Likers list may not show all current likers
 - Performance degrades with many reactions (fetching 1000+ profiles)
 
 ## API
@@ -148,7 +148,7 @@ No Likes:
 │                                     │
 │ ┌─────────────────────────────────┐ │
 │ │ [skeleton] npub1ghi789...       │ │
-│ │     3 days ago . Disliked       │ │
+│ │     3 days ago . Liked          │ │
 │ └─────────────────────────────────┘ │
 │                                     │
 └─────────────────────────────────────┘
@@ -172,7 +172,7 @@ No Likes:
 │                                     │
 │ ┌─────────────────────────────────┐ │
 │ │ [👤] Charlie Brown              │ │
-│ │     3 days ago . Disliked       │ │
+│ │     3 days ago . Liked          │ │
 │ └─────────────────────────────────┘ │
 │                                     │
 └─────────────────────────────────────┘
@@ -227,17 +227,29 @@ Custom styling:
 
 ## Likers Dialog
 
-Shows individual like details with progressive loading:
+The component passes only current likers to the dialog, with progressive loading:
 - Triggered by clicking like count
 - Opens instantly with skeleton loaders showing npubs
 - Profile metadata loads in background
 - Each entry updates independently as data loads
 
+The count and dialog use the same netted reaction set. The newest reaction per
+pubkey is selected; only entries whose content is `+` or the empty string are
+passed to the dialog. A newer `-` reaction therefore removes that pubkey from
+both the like count and the likers list.
+
+Interfaces covered by this behavior:
+
+- `LikeDetails` — `{ authorPubkey, date, content }` for one netted reaction
+- `LikeCountResult` — `totalCount`, `likedCount`, `dislikedCount`, and `likeDetails`
+- `filterLikers(likeDetails)` — keeps only current like reactions
+- `OpenLikersModalParams` — dialog input containing filtered `likeDetails`, optional `theme`, and optional `relays`
+
 Each reaction entry shows:
 - Author name (from profile metadata, fallback to npub)
 - Profile picture (from metadata, fallback to default emoji)
 - Time of reaction (relative time)
-- Reaction type badge: "Liked" (blue) or "Disliked" (red)
+- Reaction type badge: "Liked" (blue)
 - Clickable link to njump.me profile
 
 ## Help Dialog

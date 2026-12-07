@@ -141,7 +141,7 @@ hasUserLiked(url, userPubkey, relays):
 - Pattern borrowed from zappers dialog
 
 ### Entry Display
-- Shows: Author (profile name or npub), time (relative), badge ("Liked"/"Disliked")
+- Shows: Author (profile name or npub), time (relative), badge ("Liked")
 - Fetches profiles from kind 0 events
 - Falls back to npub for name and 👤 emoji for picture
 - Links to njump.me profiles
