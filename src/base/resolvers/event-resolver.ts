@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: MIT
 
-import { NDKEvent } from '@nostr-dev-kit/ndk';
+import NDK, { NDKEvent, NDKRelaySet } from '@nostr-dev-kit/ndk';
 import { nip19 } from 'nostr-tools';
+import { normalizeURL } from 'nostr-tools/utils';
 import { NostrService } from '../../common/nostr-service';
 import { isValidHex, validateNoteId, validateEventId } from '../../common/utils';
 
@@ -111,7 +112,7 @@ export class EventResolver {
       throw new Error("Invalid naddr: expected naddr type");
     }
 
-    const { kind, pubkey, identifier: dTag } = decoded.data;
+    const { kind, pubkey, identifier: dTag, relays: hintRelays } = decoded.data;
 
     // Query for the addressable event
     const filter = {
@@ -120,7 +121,11 @@ export class EventResolver {
       '#d': [dTag],
     };
 
-    const events = await this.nostrService.getNDK().fetchEvents(filter);
+    const ndk = this.nostrService.getNDK();
+    const relaySet = this.buildResolutionRelaySet(ndk, hintRelays);
+    const events = relaySet
+      ? await ndk.fetchEvents(filter, undefined, relaySet)
+      : await ndk.fetchEvents(filter);
 
     if (!events || events.size === 0) {
       throw new Error("Addressable event not found");
@@ -143,5 +148,34 @@ export class EventResolver {
     }
 
     return latestEvent;
+  }
+
+  /**
+   * Build a relay set for addressable-event resolution from the relay hints
+   * embedded in an naddr merged with the configured relays. Invalid hints are
+   * dropped; unreachable ones fail on their own while the rest of the set
+   * still answers. Returns null when there are no usable hints, so callers
+   * fetch through the default pool instead.
+   */
+  private buildResolutionRelaySet(ndk: NDK, hintRelays?: string[]): NDKRelaySet | null {
+    const validHints = (hintRelays ?? []).filter((url): url is string => {
+      if (typeof url !== 'string') return false;
+      try {
+        const protocol = new URL(url).protocol;
+        return protocol === 'wss:' || protocol === 'ws:';
+      } catch {
+        return false;
+      }
+    });
+
+    if (validHints.length === 0) return null;
+
+    const merged = new Map<string, string>();
+    for (const url of [...validHints, ...this.nostrService.getRelays()]) {
+      const key = normalizeURL(url);
+      if (!merged.has(key)) merged.set(key, url);
+    }
+
+    return NDKRelaySet.fromRelayUrls([...merged.values()], ndk);
   }
 }
