@@ -132,7 +132,7 @@
     "@scure/base": "^1.1.1",
     "@types/dompurify": "^3.0.5",
     "@types/qrcode": "^1.5.5",
-    "dompurify": "^3.2.6",
+    "dompurify": "^3.5.1",
     "hls-video-element": "^1.5.10",
     "light-bolt11-decoder": "^3.2.0",
     "nostr-tools": "^2.7.2",
