@@ -89,3 +89,20 @@ export function viewerIsLiked(likeDetails: LikeDetails[], pubkey: string): boole
   );
   return !!mine && isLikeContent(mine.content);
 }
+
+/** Keep likers modal consistent with the like counter semantics. */
+export function filterLikers(likeDetails: LikeDetails[]): LikeDetails[] {
+  return likeDetails.filter((detail) => isLikeContent(detail.content));
+}
+
+export function buildLikersDialogOptions(params: {
+  likeDetails: LikeDetails[];
+  theme: string;
+  relays: string[];
+}) {
+  return {
+    likeDetails: filterLikers(params.likeDetails),
+    theme: params.theme === 'dark' ? ('dark' as const) : ('light' as const),
+    relays: params.relays,
+  };
+}
