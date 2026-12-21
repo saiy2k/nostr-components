@@ -3,7 +3,7 @@
 > [!IMPORTANT]
 > ## We are not accepting outside contributions or pull requests for a while
 >
-> I like to look closely at everything that goes into this repo, and I move through that work at my own pace.
+> I'm busy with other projects, so this one is low priority for me right now. I like to look closely at everything that goes into this repo, and I move through that work at my own pace.
 >
 > Issues and bug reports are fine. Please don't open pull requests, or ask to be assigned to issues, until this notice is removed.
 
