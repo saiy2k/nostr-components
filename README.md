@@ -1,5 +1,12 @@
 # Nostr Components
 
+> [!IMPORTANT]
+> ## We are not accepting outside contributions or pull requests for a while
+>
+> I like to look closely at everything that goes into this repo, and I move through that work at my own pace.
+>
+> Issues and bug reports are fine. Please don't open pull requests, or ask to be assigned to issues, until this notice is removed.
+
 **Embed Nostr anywhere on the internet, a Zap Button for every webpage.**
 
 ## About the Project
@@ -324,8 +331,9 @@ The production build automatically excludes all testing stories to keep the publ
 
 ## 🤝 Contributing
 
-We welcome contributions!  
-Feel free to submit issues, feature requests, or PRs on [GitHub](https://github.com/saiy2k/nostr-components/issues).
+We are not accepting outside contributions or pull requests for a while.
+
+Issues and bug reports are fine on [GitHub](https://github.com/saiy2k/nostr-components/issues). Please don't open pull requests, or ask to be assigned to issues, until the notice at the top of this page is removed.
 
 ---
 
