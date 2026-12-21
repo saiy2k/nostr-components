@@ -1,10 +1,20 @@
 // SPDX-License-Identifier: MIT
 
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { NDKEvent } from '@nostr-dev-kit/ndk';
+import { NDKEvent, NDKRelaySet } from '@nostr-dev-kit/ndk';
 import { nip19 } from 'nostr-tools';
 import { EventResolver } from '../event-resolver';
 import { NostrService } from '../../../common/nostr-service';
+
+vi.mock('@nostr-dev-kit/ndk', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@nostr-dev-kit/ndk')>();
+  return {
+    ...actual,
+    NDKRelaySet: {
+      fromRelayUrls: vi.fn((urls: string[]) => ({ urls })),
+    },
+  };
+});
 
 describe('EventResolver - validateNaddr', () => {
   let resolver: EventResolver;
@@ -71,7 +81,9 @@ describe('EventResolver - resolveAddressableEvent', () => {
     };
     mockNostrService = {
       getNDK: vi.fn(() => mockNDK),
+      getRelays: vi.fn(() => []),
     };
+    (NDKRelaySet.fromRelayUrls as any).mockClear();
     
     resolver = new EventResolver(mockNostrService as unknown as NostrService);
   });
@@ -100,11 +112,15 @@ describe('EventResolver - resolveAddressableEvent', () => {
 
     expect(result).toBe(mockEvent);
     expect(mockNostrService.getNDK).toHaveBeenCalled();
-    expect(mockFetchEvents).toHaveBeenCalledWith({
-      kinds: [kind],
-      authors: [pubkey],
-      '#d': [identifier],
-    });
+    expect(mockFetchEvents).toHaveBeenCalledWith(
+      {
+        kinds: [kind],
+        authors: [pubkey],
+        '#d': [identifier],
+      },
+      undefined,
+      expect.anything(),
+    );
   });
 
   it('should throw error for invalid naddr format', async () => {
@@ -145,6 +161,78 @@ describe('EventResolver - resolveAddressableEvent', () => {
 
     expect(result).toBe(newerEvent);
     expect(result.id).toBe('event-2');
+  });
+
+  it('should route the lookup through naddr relay hints merged with configured relays', async () => {
+    mockNostrService.getRelays = vi.fn(() => ['wss://shared.example/']);
+
+    const hintedNaddr = nip19.naddrEncode({
+      kind: 30312,
+      pubkey: 'a'.repeat(64),
+      identifier: 'livestream-1',
+      relays: ['wss://hint.example', 'wss://shared.example'],
+    });
+
+    const mockEvent = {
+      id: 'event-hinted',
+      kind: 30312,
+      pubkey: 'a'.repeat(64),
+      created_at: 1699123456,
+      tags: [['d', 'livestream-1']],
+      content: '',
+      sig: '',
+    } as unknown as NDKEvent;
+
+    mockFetchEvents.mockResolvedValue(new Set([mockEvent]));
+
+    const result = await resolver.resolveAddressableEvent({ naddr: hintedNaddr });
+
+    expect(result).toBe(mockEvent);
+    expect(NDKRelaySet.fromRelayUrls).toHaveBeenCalledTimes(1);
+    const [urls] = (NDKRelaySet.fromRelayUrls as any).mock.calls[0];
+    expect(urls).toHaveLength(2);
+    expect(urls).toContain('wss://hint.example');
+    expect(urls).toContain('wss://shared.example');
+    expect(mockFetchEvents).toHaveBeenCalledWith(
+      {
+        kinds: [30312],
+        authors: ['a'.repeat(64)],
+        '#d': ['livestream-1'],
+      },
+      undefined,
+      { urls },
+    );
+  });
+
+  it('should ignore invalid hints and fetch through the default pool', async () => {
+    const badHintNaddr = nip19.naddrEncode({
+      kind: 30312,
+      pubkey: 'b'.repeat(64),
+      identifier: 'livestream-2',
+      relays: ['not-a-url', 'https://not-a-relay.example'],
+    });
+
+    const mockEvent = {
+      id: 'event-bad-hints',
+      kind: 30312,
+      pubkey: 'b'.repeat(64),
+      created_at: 1699123456,
+      tags: [['d', 'livestream-2']],
+      content: '',
+      sig: '',
+    } as unknown as NDKEvent;
+
+    mockFetchEvents.mockResolvedValue(new Set([mockEvent]));
+
+    const result = await resolver.resolveAddressableEvent({ naddr: badHintNaddr });
+
+    expect(result).toBe(mockEvent);
+    expect(NDKRelaySet.fromRelayUrls).not.toHaveBeenCalled();
+    expect(mockFetchEvents).toHaveBeenCalledWith({
+      kinds: [30312],
+      authors: ['b'.repeat(64)],
+      '#d': ['livestream-2'],
+    });
   });
 });
 
